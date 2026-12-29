@@ -1,5 +1,5 @@
 import { LANGUAGES, findLanguage } from './languages.js';
-import { initI18n, t, langName, setUiLang, getUiLang, isRtl, onUiLangChange, UI_LANGS } from './i18n.js';
+import { initI18n, t, tIn, nativeLangName, toUiLang, langName, setUiLang, getUiLang, isRtl, onUiLangChange, UI_LANGS } from './i18n.js';
 import { censor, stripMaskForSpeech } from './profanity.js';
 import { initCamera } from './camera.js';
 import { createVideoMesh } from './video.js';
@@ -243,6 +243,7 @@ const els = {
   facePartnerLangBadge: document.getElementById('facePartnerLangBadge'),
   faceMeLangBadge: document.getElementById('faceMeLangBadge'),
   facePartnerText: document.getElementById('facePartnerText'),
+  facePartnerWho: document.getElementById('facePartnerWho'),
   faceMeText: document.getElementById('faceMeText'),
   facePartnerBtn: document.getElementById('facePartnerBtn'),
   faceMeBtn: document.getElementById('faceMeBtn'),
@@ -338,6 +339,7 @@ function updateLanguageBadges() {
     els.partnerLangCardLabel.textContent = t('lang.partner');
   }
   if (cameraCtl) cameraCtl.updateDirection();
+  renderFacePartnerLang();
 }
 
 function setPhase(phase) {
@@ -392,7 +394,30 @@ function updateTurnUI() {
   els.faceMeBtn.querySelector('span').textContent =
     state.isActive && isMe ? t('orb.stop') : t('face.speak');
   els.facePartnerBtn.querySelector('span').textContent =
-    state.isActive && !isMe ? t('orb.stop') : t('face.speak');
+    state.isActive && !isMe ? facePartnerT('orb.stop') : facePartnerT('face.speak');
+}
+
+// Yuz yuze: karsi taraf 180° cevrildiyse onun bolumundeki yazilar onun dilinde
+function facePartnerT(key, vars) {
+  return state.settings.flipPartner ? tIn(state.partnerLang, key, vars) : t(key, vars);
+}
+
+function renderFacePartnerLang() {
+  const flipped = Boolean(state.settings.flipPartner);
+  const ui = toUiLang(state.partnerLang);
+  els.facePartnerWho.textContent = facePartnerT('who.partnerUpper');
+  if (flipped && ui) {
+    els.facePartnerCard.setAttribute('lang', ui);
+    els.facePartnerCard.setAttribute('dir', isRtl(ui) ? 'rtl' : 'ltr');
+  } else {
+    els.facePartnerCard.removeAttribute('lang');
+    els.facePartnerCard.removeAttribute('dir');
+  }
+  if (els.facePartnerText.dataset.untouched !== 'false' && !(state.isActive && state.activeSpeaker === 'partner')) {
+    els.facePartnerText.textContent = facePartnerT('face.tap');
+  }
+  els.facePartnerBtn.querySelector('span').textContent =
+    state.isActive && state.activeSpeaker === 'partner' ? facePartnerT('orb.stop') : facePartnerT('face.speak');
 }
 
 // Dil degisince yeniden yazilabilmesi icin anahtarla ayarlanan metinler
@@ -1013,7 +1038,11 @@ function startListening() {
   const promptMsg = t(isMe ? 'listen.mine' : 'listen.partner', { lang: listenName });
   setInterimMessage(promptMsg, false);
   if (state.mode === 'face') {
-    (isMe ? els.faceMeText : els.facePartnerText).textContent = t('listen.short', { lang: listenName });
+    (isMe ? els.faceMeText : els.facePartnerText).textContent = isMe
+      ? t('listen.short', { lang: listenName })
+      : facePartnerT('listen.short', {
+          lang: state.settings.flipPartner ? nativeLangName(listenLang, langInfo.nativeName || listenName) : listenName,
+        });
   }
 
   let finalTranscript = '';
@@ -2863,7 +2892,53 @@ function onHeadsetButton() {
 // ---------------------------------------------------------------------------
 // Cevrimdisi ceviri paketleri (Ayarlar)
 // ---------------------------------------------------------------------------
-const offlineBusy = new Set();
+// Cevrimdisi ceviri paketleri: uygulamadaki tum diller listelenir; birden fazlasi
+// secilip topluca (sirayla) indirilebilir. Ayarlar kapansa da indirme surer.
+const offlineBusy = new Set(); // su an inen ML Kit dil kodlari
+const offlineQueued = new Set(); // sirada bekleyenler
+const offlineChecked = new Set(); // kullanicinin isaretledikleri (ML Kit kodu)
+const offlineSupportCache = new Map(); // uygulama dil kodu -> { supported, mlCode }
+let offlineQueueRunning = false;
+let offlineProgress = null; // { i, n, name }
+
+async function offlineSupport(tools, code) {
+  if (offlineSupportCache.has(code)) return offlineSupportCache.get(code);
+  let info = { supported: false, mlCode: baseLang(code) };
+  try {
+    const r = await tools.offlineSupported({ lang: code });
+    info = { supported: Boolean(r.supported), mlCode: baseLang(r.code || code) };
+  } catch {
+    // desteklenmiyor say
+  }
+  offlineSupportCache.set(code, info);
+  return info;
+}
+
+async function runOfflineQueue(items) {
+  const tools = window.CeviriTools;
+  if (!tools || offlineQueueRunning) return;
+  offlineQueueRunning = true;
+  let failed = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    offlineQueued.delete(it.mlCode);
+    offlineBusy.add(it.mlCode);
+    offlineProgress = { i: i + 1, n: items.length, lang: it.name };
+    renderOfflineSection();
+    try {
+      await tools.downloadOffline({ lang: it.code });
+      offlineChecked.delete(it.mlCode);
+    } catch {
+      failed++;
+    }
+    offlineBusy.delete(it.mlCode);
+  }
+  offlineProgress = null;
+  offlineQueueRunning = false;
+  renderOfflineSection();
+  showAlert(failed ? t('offline.someFailed', { n: failed }) : t('offline.allDone'));
+}
+
 async function renderOfflineSection() {
   const tools = window.CeviriTools;
   const box = document.getElementById('offlineLangs');
@@ -2874,58 +2949,110 @@ async function renderOfflineSection() {
   } catch {
     have = [];
   }
-  const codes = [...new Set([state.myLang, state.partnerLang])];
-  const rows = await Promise.all(
-    codes.map(async (code) => {
-      let supported = true;
-      let mlCode = baseLang(code);
-      try {
-        const r = await tools.offlineSupported({ lang: code });
-        supported = Boolean(r.supported);
-        if (r.code) mlCode = baseLang(r.code);
-      } catch {
-        supported = false;
-      }
-      const row = document.createElement('div');
-      row.className = 'offline-row';
-      const name = document.createElement('span');
-      name.className = 'offline-name';
-      name.textContent = displayLangName(code, findLanguage(code).name);
-      row.appendChild(name);
-      if (!supported) {
-        const st = document.createElement('span');
-        st.className = 'offline-status muted';
-        st.textContent = t('offline.notAvailable');
-        row.appendChild(st);
-      } else if (have.includes(mlCode)) {
-        const st = document.createElement('span');
-        st.className = 'offline-status ok';
-        st.textContent = t('offline.ready');
-        row.appendChild(st);
-      } else {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'mini-btn offline-dl';
-        const busy = offlineBusy.has(mlCode);
-        btn.disabled = busy;
-        btn.textContent = busy ? t('offline.downloading') : t('offline.download');
-        btn.addEventListener('click', async () => {
-          offlineBusy.add(mlCode);
-          renderOfflineSection();
-          try {
-            await tools.downloadOffline({ lang: code });
-          } catch {
-            showAlert(t('offline.dlFailed'));
-          }
-          offlineBusy.delete(mlCode);
-          renderOfflineSection();
-        });
-        row.appendChild(btn);
-      }
-      return row;
-    })
-  );
-  box.replaceChildren(...rows);
+  // Ayni ceviri modelini kullanan diller tek satir (or. en-US / en-GB)
+  const mine = [...new Set([state.myLang, state.partnerLang])];
+  const ordered = [...mine, ...LANGUAGES.map((l) => l.code).filter((c) => !mine.includes(c))];
+  const items = [];
+  const seen = new Set();
+  for (const code of ordered) {
+    const info = await offlineSupport(tools, code);
+    if (seen.has(info.mlCode)) continue;
+    seen.add(info.mlCode);
+    items.push({
+      code,
+      mlCode: info.mlCode,
+      supported: info.supported,
+      have: have.includes(info.mlCode),
+      name: displayLangName(code, findLanguage(code).name),
+      mine: mine.includes(code),
+    });
+  }
+  const sortable = items.filter((x) => !x.mine).sort((a, b) => a.name.localeCompare(b.name, getUiLang()));
+  const list = [...items.filter((x) => x.mine), ...sortable];
+  const selectable = list.filter((x) => x.supported && !x.have && !offlineBusy.has(x.mlCode) && !offlineQueued.has(x.mlCode));
+  [...offlineChecked].forEach((m) => {
+    if (!selectable.some((x) => x.mlCode === m)) offlineChecked.delete(m);
+  });
+
+  // Ust cubuk: tumunu sec / kaldir, secilenleri indir, ilerleme
+  const bar = document.createElement('div');
+  bar.className = 'offline-bar';
+  const allOn = selectable.length > 0 && selectable.every((x) => offlineChecked.has(x.mlCode));
+  const selAll = document.createElement('button');
+  selAll.type = 'button';
+  selAll.className = 'mini-btn';
+  selAll.disabled = !selectable.length;
+  selAll.textContent = allOn ? t('offline.selectNone') : t('offline.selectAll');
+  selAll.addEventListener('click', () => {
+    if (allOn) offlineChecked.clear();
+    else selectable.forEach((x) => offlineChecked.add(x.mlCode));
+    renderOfflineSection();
+  });
+  const dlSel = document.createElement('button');
+  dlSel.type = 'button';
+  dlSel.className = 'online-btn primary offline-dl-selected';
+  dlSel.disabled = !offlineChecked.size || offlineQueueRunning;
+  dlSel.textContent = t('offline.downloadSelected', { n: offlineChecked.size });
+  dlSel.addEventListener('click', () => {
+    const queue = list.filter((x) => offlineChecked.has(x.mlCode));
+    queue.forEach((x) => offlineQueued.add(x.mlCode));
+    offlineChecked.clear();
+    runOfflineQueue(queue);
+  });
+  bar.append(selAll, dlSel);
+  const nodes = [bar];
+  if (offlineProgress) {
+    const prog = document.createElement('div');
+    prog.className = 'offline-progress';
+    prog.setAttribute('role', 'status');
+    prog.textContent = t('offline.progress', offlineProgress);
+    nodes.push(prog);
+  }
+
+  for (const it of list) {
+    const row = document.createElement('label');
+    row.className = 'offline-row' + (it.mine ? ' mine' : '');
+    const left = document.createElement('span');
+    left.className = 'offline-left';
+    const canPick = selectable.includes(it);
+    if (canPick) {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'offline-check';
+      cb.checked = offlineChecked.has(it.mlCode);
+      cb.addEventListener('change', () => {
+        if (cb.checked) offlineChecked.add(it.mlCode);
+        else offlineChecked.delete(it.mlCode);
+        dlSel.disabled = !offlineChecked.size || offlineQueueRunning;
+        dlSel.textContent = t('offline.downloadSelected', { n: offlineChecked.size });
+        const nowAll = selectable.every((x) => offlineChecked.has(x.mlCode));
+        selAll.textContent = nowAll ? t('offline.selectNone') : t('offline.selectAll');
+      });
+      left.appendChild(cb);
+    }
+    const name = document.createElement('span');
+    name.className = 'offline-name';
+    name.textContent = it.name;
+    left.appendChild(name);
+    row.appendChild(left);
+    const st = document.createElement('span');
+    st.className = 'offline-status';
+    if (!it.supported) {
+      st.classList.add('muted');
+      st.textContent = t('offline.notAvailable');
+    } else if (it.have) {
+      st.classList.add('ok');
+      st.textContent = t('offline.ready');
+    } else if (offlineBusy.has(it.mlCode)) {
+      st.textContent = t('offline.downloading');
+    } else if (offlineQueued.has(it.mlCode)) {
+      st.classList.add('muted');
+      st.textContent = t('offline.queued');
+    }
+    if (st.textContent) row.appendChild(st);
+    nodes.push(row);
+  }
+  box.replaceChildren(...nodes);
 }
 
 // Event Listeners
@@ -3178,6 +3305,7 @@ function bindEvents() {
   els.flipPartnerToggle.addEventListener('change', (e) => {
     state.settings.flipPartner = e.target.checked;
     els.facePartnerCard.classList.toggle('flipped', state.settings.flipPartner);
+    renderFacePartnerLang();
     saveSettings();
   });
 
@@ -3237,9 +3365,8 @@ function rerenderForUiLang() {
   renderParticipants();
   renderAudioRoute();
   // Henuz konusulmamis yuz yuze kartlari yeni dilde goster
-  [els.faceMeText, els.facePartnerText].forEach((el) => {
-    if (!state.isActive && el.dataset.untouched !== 'false') el.textContent = t('face.tap');
-  });
+  if (!state.isActive && els.faceMeText.dataset.untouched !== 'false') els.faceMeText.textContent = t('face.tap');
+  renderFacePartnerLang();
 }
 
 function bindUiLang() {
@@ -3247,7 +3374,7 @@ function bindUiLang() {
   populateUiLangSelect();
   setInterimKey('hint.start', null, true);
   els.faceMeText.textContent = t('face.tap');
-  els.facePartnerText.textContent = t('face.tap');
+  els.facePartnerText.textContent = facePartnerT('face.tap');
   els.messageCount.textContent = t('stream.count', { n: 0 });
   const sel = document.getElementById('uiLangSelect');
   if (sel) sel.addEventListener('change', (e) => setUiLang(e.target.value));

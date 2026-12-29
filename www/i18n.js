@@ -99,6 +99,29 @@ export function t(key, vars) {
   return s;
 }
 
+/** Belirli bir dilde ceviri (or. yuz yuze modunda karsidakinin kendi dili). */
+export function tIn(langCode, key, vars) {
+  const ui = toUiLang(langCode);
+  const dict = (ui && STRINGS[ui]) || {};
+  let s = dict[key];
+  if (s === undefined) return t(key, vars);
+  if (vars) {
+    s = s.replace(/\{(\w+)\}/g, (m, name) => (vars[name] !== undefined && vars[name] !== null ? String(vars[name]) : m));
+  }
+  return s;
+}
+
+/** Bir dil kodunun kendi dilindeki adi (or. de-DE -> Deutsch). */
+export function nativeLangName(code, fallback) {
+  try {
+    const name = new Intl.DisplayNames([code], { type: 'language' }).of(code);
+    if (name && name !== code) return name.charAt(0).toLocaleUpperCase(code) + name.slice(1);
+  } catch {
+    // eski tarayici
+  }
+  return fallback || code;
+}
+
 let displayNames = null;
 let displayNamesLang = null;
 

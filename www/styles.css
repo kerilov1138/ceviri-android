@@ -2411,3 +2411,57 @@ html[dir='rtl'] .cam-live-badge {
     height: 88px;
   }
 }
+
+/* Cevrimdisi paketler: coklu secim ve toplu indirme */
+.offline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 2px;
+}
+.offline-dl-selected {
+  padding: 8px 14px;
+  font-size: 0.88rem;
+}
+.offline-progress {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--me);
+}
+.offline-langs {
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.offline-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.offline-check {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  accent-color: var(--me);
+}
+label.offline-row {
+  cursor: pointer;
+}
+.offline-row.mine {
+  border-color: var(--me);
+}
+/* Ayarlar penceresi ekrandan uzunsa ust kisim (kapat dugmesi) kaybolmasin: govde kaysin */
+#settingsModal .modal-card {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 40px);
+}
+#settingsModal .modal-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#settingsModal .offline-langs {
+  max-height: 38vh;
+}

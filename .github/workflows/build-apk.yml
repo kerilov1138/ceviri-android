@@ -40,6 +40,7 @@ jobs:
       - name: CEVIRI.exe derle
         run: |
           npm run copy-core
+          node scripts/write-version.js
           node desktop/build-exe.js
 
       - name: CEVIRI.exe calisiyor mu
@@ -95,7 +96,9 @@ jobs:
         run: npm test
 
       - name: Davet linki adresini yaz (GitHub Pages)
-        run: node scripts/write-web-url.js
+        run: |
+          node scripts/write-web-url.js
+          node scripts/write-version.js
 
       - name: Web dosyalarini Android projesine kopyala (cap sync)
         run: npm run sync
@@ -203,6 +206,7 @@ jobs:
         run: |
           npm run copy-core
           node scripts/write-web-url.js
+          node scripts/write-version.js
           touch www/.nojekyll
 
       - name: GitHub Pages ayarla

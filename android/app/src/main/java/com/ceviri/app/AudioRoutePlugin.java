@@ -111,6 +111,7 @@ public class AudioRoutePlugin extends Plugin {
         final String text = call.getString("text", "");
         final String lang = call.getString("lang", "tr-TR");
         final float rate = call.getFloat("rate", 1.0f);
+        final String voice = call.getString("voice", null); // Ayarlar > Ses Secimi (bos: dilin varsayilani)
         if (text == null || text.trim().isEmpty()) {
             call.resolve();
             return;
@@ -119,19 +120,29 @@ public class AudioRoutePlugin extends Plugin {
         main.post(() -> {
             stopInternal();
             activeCall = call;
-            Runnable work = () -> synthesizeAndPlay(call, text, lang, rate);
+            Runnable work = () -> synthesizeAndPlay(call, text, lang, rate, voice);
             if (ttsReady) work.run();
             else waitingForTts.add(work);
         });
     }
 
-    private void synthesizeAndPlay(PluginCall call, String text, String lang, float rate) {
+    private void synthesizeAndPlay(PluginCall call, String text, String lang, float rate, String voice) {
         if (!ttsReady || tts == null) {
             finish(call, "tts");
             return;
         }
         try {
             tts.setLanguage(Locale.forLanguageTag(lang));
+            if (voice != null && !voice.isEmpty()) {
+                try {
+                    java.util.Set<android.speech.tts.Voice> all = tts.getVoices();
+                    if (all != null) {
+                        for (android.speech.tts.Voice v : all) {
+                            if (voice.equals(v.getName())) { tts.setVoice(v); break; }
+                        }
+                    }
+                } catch (Exception ignored) { /* secilen ses yoksa dilin varsayilani */ }
+            }
             tts.setSpeechRate(rate);
             final File out = new File(getContext().getCacheDir(), "ceviri_tts.wav");
             final String id = "ceviri-" + (++utteranceCounter);

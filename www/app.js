@@ -3,6 +3,16 @@ import { initI18n, t, tIn, nativeLangName, toUiLang, langName, setUiLang, getUiL
 import { censor, stripMaskForSpeech } from './profanity.js';
 import { initCamera } from './camera.js';
 import { createVideoMesh } from './video.js';
+import {
+  compareVersions,
+  repoFromPagesUrl,
+  releaseInfo,
+  createSavedStore,
+  voicesForLang,
+  isCodeLikeVoiceName,
+  resolveTheme,
+  OFFLINE_PACK_MB,
+} from './extras.js';
 
 // Online oda modulu (online-relay.js) karsiya gidecek metni de filtrelesin
 window.CeviriCensor = censor;
@@ -155,6 +165,9 @@ const state = {
     headsetButton: true, // kulaklik dugmesiyle konus (uygulama)
     flipPartner: false,
     speechRate: 1.0,
+    voices: {}, // dil kodu -> secilen ses adi (Ayarlar > Ses Secimi)
+    theme: 'dark', // 'dark' | 'light' | 'system'
+    autoSave: false, // konusmalari bu cihazda otomatik sakla
     ...loadSavedSettings(),
   },
   recognition: null,
@@ -269,6 +282,7 @@ const els = {
   settingsBtn: document.getElementById('settingsBtn'),
   settingsModal: document.getElementById('settingsModal'),
   closeSettingsBtn: document.getElementById('closeSettingsBtn'),
+  savedModal: document.getElementById('savedModal'),
   autoSpeakToggle: document.getElementById('autoSpeakToggle'),
   autoLoopToggle: document.getElementById('autoLoopToggle'),
   flipPartnerToggle: document.getElementById('flipPartnerToggle'),
@@ -469,6 +483,11 @@ function loadVoices() {
 
 function pickBestVoice(langCode) {
   if (!state.voices.length) loadVoices();
+  const chosen = state.settings.voices && state.settings.voices[langCode];
+  if (chosen) {
+    const v = state.voices.find((x) => x.name === chosen);
+    if (v) return v;
+  }
   const exact = state.voices.find((v) => v.lang.toLowerCase() === langCode.toLowerCase());
   if (exact) return exact;
   const prefix = langCode.split('-')[0].toLowerCase();
@@ -831,7 +850,12 @@ function speakBoth(text, langCode) {
       AudioRoute.stop().catch(() => {});
       finish();
     }, maxMs);
-    AudioRoute.speakBoth({ text, lang: langCode, rate: state.settings.speechRate || 1 })
+    AudioRoute.speakBoth({
+      text,
+      lang: langCode,
+      rate: state.settings.speechRate || 1,
+      voice: (state.settings.voices && state.settings.voices[langCode]) || undefined,
+    })
       .then(finish)
       .catch(() => {
         // Olmazsa normal yoldan (yalnizca kulaklik) oku
@@ -883,7 +907,13 @@ function speakTextCore(text, langCode, opts) {
     utterance.lang = langCode;
     utterance.rate = state.settings.speechRate;
     const voice = pickBestVoice(langCode);
-    if (voice) utterance.voice = voice;
+    if (voice) {
+      try {
+        utterance.voice = voice;
+      } catch {
+        // ses artik yok / gecersiz: dilin varsayilan sesiyle okunur
+      }
+    }
 
     let settled = false;
     const finish = () => {
@@ -1412,6 +1442,7 @@ function appendMessage({
   };
   state.messages.push(msg);
   els.messageCount.textContent = t('stream.count', { n: state.messages.length });
+  scheduleAutoSave();
 
   const card = document.createElement('article');
   card.className = `msg-card ${speaker}`;
@@ -2164,6 +2195,7 @@ function onFileMessage(meta, roomCode) {
     time,
   });
   els.messageCount.textContent = t('stream.count', { n: state.messages.length });
+  scheduleAutoSave();
   els.chatStream.appendChild(card);
   els.chatStream.scrollTop = els.chatStream.scrollHeight;
   if (entry.state === 'ready') loadFileThumb(entry);
@@ -2733,8 +2765,8 @@ function exportWho(m) {
   return m.senderName || (m.speaker === 'me' ? t('who.meUpper') : t('who.partnerUpper'));
 }
 
-function exportFileBase() {
-  const d = new Date();
+function exportFileBase(when) {
+  const d = when instanceof Date ? when : new Date();
   const pad = (n) => String(n).padStart(2, '0');
   return `ceviri-sohbet-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
 }
@@ -2744,9 +2776,9 @@ function escapeHtml(str) {
 }
 
 // Iki dilli, yazdirilabilir dokum (tum alfabeler icin sistem yazi tipleri)
-function buildTranscriptHtml() {
-  const dateStr = new Date().toLocaleString(getUiLang());
-  const items = state.messages
+function buildTranscriptHtml(messages = state.messages, when = new Date()) {
+  const dateStr = when.toLocaleString(getUiLang());
+  const items = messages
     .map((m) => {
       const langs = m.targetLang
         ? `${findLanguage(m.sourceLang).short} → ${findLanguage(m.targetLang).short}`
@@ -2779,17 +2811,18 @@ function buildTranscriptHtml() {
 </head>
 <body>
 <h1>${escapeHtml(t('export.docTitle'))}</h1>
-<div class="meta">${escapeHtml(dateStr)} · ${escapeHtml(t('stream.count', { n: state.messages.length }))}</div>
+<div class="meta">${escapeHtml(dateStr)} · ${escapeHtml(t('stream.count', { n: messages.length }))}</div>
 ${items}
 </body>
 </html>`;
 }
 
-async function exportPdf() {
+async function exportPdf(messages = state.messages, when = new Date()) {
   els.exportModal.classList.add('hidden');
-  if (!state.messages.length) return;
-  const html = buildTranscriptHtml();
-  const name = exportFileBase();
+  if (!Array.isArray(messages)) messages = state.messages; // tiklama olayi
+  if (!messages.length) return;
+  const html = buildTranscriptHtml(messages, when);
+  const name = exportFileBase(when);
   if (window.CeviriTools) {
     // Uygulama: sistemin "PDF olarak kaydet" ekrani
     try {
@@ -2817,17 +2850,18 @@ async function exportPdf() {
   frame.srcdoc = html;
 }
 
-async function exportTxt() {
+async function exportTxt(messages = state.messages, when = new Date()) {
   els.exportModal.classList.add('hidden');
-  if (!state.messages.length) return;
-  const lines = state.messages.map(
+  if (!Array.isArray(messages)) messages = state.messages; // tiklama olayi
+  if (!messages.length) return;
+  const lines = messages.map(
     (m) =>
       `[${m.time}] ${m.senderName || (m.speaker === 'me' ? t('who.meUpper') : t('who.partnerUpper'))} (${findLanguage(m.sourceLang).short} -> ${findLanguage(m.targetLang).short})\n${t('export.original')}: ${m.originalText}\n${t('export.translation')}: ${m.translatedText}\n`
   );
-  const header = `${t('export.docTitle')} — ${new Date().toLocaleString(getUiLang())}\n\n`;
+  const header = `${t('export.docTitle')} — ${when.toLocaleString(getUiLang())}\n\n`;
   const blob = new Blob(['\ufeff' + header + lines.join('\n')], { type: 'text/plain;charset=utf-8' });
   try {
-    await saveBlob(blob, `${exportFileBase()}.txt`, 'text/plain');
+    await saveBlob(blob, `${exportFileBase(when)}.txt`, 'text/plain');
   } catch {
     showAlert(t('export.failed'));
   }
@@ -2898,6 +2932,7 @@ const offlineBusy = new Set(); // su an inen ML Kit dil kodlari
 const offlineQueued = new Set(); // sirada bekleyenler
 const offlineChecked = new Set(); // kullanicinin isaretledikleri (ML Kit kodu)
 const offlineSupportCache = new Map(); // uygulama dil kodu -> { supported, mlCode }
+const offlineDeleting = new Set(); // su an silinen paketler
 let offlineQueueRunning = false;
 let offlineProgress = null; // { i, n, name }
 
@@ -3000,7 +3035,12 @@ async function renderOfflineSection() {
     runOfflineQueue(queue);
   });
   bar.append(selAll, dlSel);
-  const nodes = [bar];
+  // Indirilmis paket sayisi ve kapladigi yaklasik alan (Ingilizce dahili, sayilmaz)
+  const extra = have.filter((m) => m !== 'en');
+  const summary = document.createElement('div');
+  summary.className = 'offline-summary';
+  summary.textContent = t('offline.summary', { n: extra.length, mb: extra.length * OFFLINE_PACK_MB });
+  const nodes = [summary, bar];
   if (offlineProgress) {
     const prog = document.createElement('div');
     prog.className = 'offline-progress';
@@ -3040,9 +3080,30 @@ async function renderOfflineSection() {
     if (!it.supported) {
       st.classList.add('muted');
       st.textContent = t('offline.notAvailable');
+    } else if (it.have && it.mlCode === 'en') {
+      st.classList.add('muted');
+      st.textContent = t('offline.builtIn');
+    } else if (offlineDeleting.has(it.mlCode)) {
+      st.classList.add('muted');
+      st.textContent = t('offline.deleting');
     } else if (it.have) {
       st.classList.add('ok');
       st.textContent = t('offline.ready');
+      const del = makeConfirmButton('mini-btn danger-btn offline-del', t('offline.delete'), t('offline.deleteConfirm'), async () => {
+        offlineDeleting.add(it.mlCode);
+        renderOfflineSection();
+        try {
+          await tools.deleteOffline({ lang: it.code });
+        } catch {
+          showAlert(t('offline.deleteFailed'));
+        }
+        offlineDeleting.delete(it.mlCode);
+        renderOfflineSection();
+      });
+      del.disabled = offlineQueueRunning;
+      row.append(st, del);
+      nodes.push(row);
+      continue;
     } else if (offlineBusy.has(it.mlCode)) {
       st.textContent = t('offline.downloading');
     } else if (offlineQueued.has(it.mlCode)) {
@@ -3053,6 +3114,412 @@ async function renderOfflineSection() {
     nodes.push(row);
   }
   box.replaceChildren(...nodes);
+}
+
+// ---------------------------------------------------------------------------
+// Ortak: iki dokunuslu onay dugmesi (yanlislikla silmeyi onler, pencere acmaz)
+// ---------------------------------------------------------------------------
+function makeConfirmButton(className, label, confirmLabel, onConfirm) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = className;
+  btn.textContent = label;
+  let armed = false;
+  let timer = null;
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!armed) {
+      armed = true;
+      btn.textContent = confirmLabel;
+      btn.classList.add('armed');
+      timer = setTimeout(() => {
+        armed = false;
+        btn.textContent = label;
+        btn.classList.remove('armed');
+      }, 3500);
+      return;
+    }
+    clearTimeout(timer);
+    armed = false;
+    btn.classList.remove('armed');
+    onConfirm(btn);
+  });
+  return btn;
+}
+
+// ---------------------------------------------------------------------------
+// Gorunum: koyu / acik / telefona gore
+// ---------------------------------------------------------------------------
+const themeMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+
+function applyTheme() {
+  const choice = state.settings.theme || 'dark';
+  const th = resolveTheme(choice, Boolean(themeMq && themeMq.matches));
+  document.documentElement.dataset.theme = th;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', th === 'light' ? '#f4f5f8' : '#09090b');
+  document.querySelectorAll('#themeSeg [data-theme-val]').forEach((b) => {
+    const on = b.dataset.themeVal === choice;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', String(on));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Ses secimi (Ayarlar): her dil icin okuyacak ses
+// ---------------------------------------------------------------------------
+function voiceLabel(v, i, langCode) {
+  const name = isCodeLikeVoiceName(v.name) ? t('voice.option', { n: i + 1 }) : v.name;
+  const tags = [];
+  const vLang = String(v.lang || '').replace(/_/g, '-');
+  if (vLang && vLang.toLowerCase() !== String(langCode).toLowerCase()) tags.push(vLang);
+  if (v.localService === false) tags.push(t('voice.online'));
+  return tags.length ? `${name} (${tags.join(', ')})` : name;
+}
+
+function renderVoiceSection() {
+  const box = document.getElementById('voiceRows');
+  if (!box) return;
+  loadVoices();
+  const langs = [...new Set([state.myLang, state.partnerLang])];
+  const rows = langs.map((code) => {
+    const row = document.createElement('div');
+    row.className = 'voice-row';
+    const head = document.createElement('div');
+    head.className = 'voice-row-head';
+    const nm = document.createElement('strong');
+    nm.textContent = displayLangName(code, findLanguage(code).name);
+    const who = document.createElement('span');
+    who.className = 'voice-who';
+    who.textContent = code === state.myLang ? t('voice.me') : t('voice.partner');
+    head.append(nm, who);
+    const ctrl = document.createElement('div');
+    ctrl.className = 'voice-ctrl';
+    const sel = document.createElement('select');
+    sel.className = 'voice-select';
+    sel.setAttribute('aria-label', `${t('voice.title')}: ${nm.textContent}`);
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = t('voice.default');
+    sel.appendChild(def);
+    const list = voicesForLang(state.voices, code);
+    list.forEach((v, i) => {
+      const o = document.createElement('option');
+      o.value = v.name;
+      o.textContent = voiceLabel(v, i, code);
+      sel.appendChild(o);
+    });
+    const chosen = (state.settings.voices || {})[code] || '';
+    sel.value = list.some((v) => v.name === chosen) ? chosen : '';
+    sel.addEventListener('change', () => {
+      state.settings.voices = { ...(state.settings.voices || {}) };
+      if (sel.value) state.settings.voices[code] = sel.value;
+      else delete state.settings.voices[code];
+      saveSettings();
+    });
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'mini-btn voice-play';
+    play.textContent = t('voice.test');
+    play.addEventListener('click', () => speakText(tIn(code, 'voice.sample'), code));
+    ctrl.append(sel, play);
+    row.append(head, ctrl);
+    if (!list.length) {
+      const note = document.createElement('span');
+      note.className = 'setting-desc';
+      note.textContent = t('voice.none');
+      row.appendChild(note);
+    }
+    return row;
+  });
+  box.replaceChildren(...rows);
+}
+
+// ---------------------------------------------------------------------------
+// Konusma kayitlari (yalnizca bu cihazda)
+// ---------------------------------------------------------------------------
+const savedStore = createSavedStore(localStorage);
+let autoSaveTimer = null;
+let savedView = null; // null: liste; aksi halde acik kaydin kimligi
+
+function newConvId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+state.convId = newConvId();
+state.convStarted = Date.now();
+
+function startNewConversation() {
+  state.convId = newConvId();
+  state.convStarted = Date.now();
+}
+
+function scheduleAutoSave() {
+  if (!state.settings.autoSave) return;
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => saveCurrentConversation(false), 1200);
+}
+
+function flushAutoSave() {
+  if (autoSaveTimer && state.settings.autoSave) saveCurrentConversation(false);
+}
+
+/** Su anki konusmayi kaydeder (ayni konusma tekrar kaydedilirse guncellenir) */
+function saveCurrentConversation(manual) {
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = null;
+  if (!state.messages.length) return false;
+  try {
+    savedStore.upsert({
+      id: state.convId,
+      started: state.convStarted,
+      mode: state.mode,
+      myLang: state.myLang,
+      partnerLang: state.partnerLang,
+      messages: state.messages,
+    });
+  } catch {
+    showAlert(t('saved.full'));
+    return false;
+  }
+  if (manual) showAlert(t('saved.savedOk'));
+  renderSavedButton();
+  if (!els.savedModal.classList.contains('hidden') && !savedView) renderSavedModal();
+  return true;
+}
+
+function renderSavedButton() {
+  const btn = document.getElementById('openSavedBtn');
+  if (btn) btn.textContent = t('saved.open', { n: savedStore.list().length });
+}
+
+function savedLangs(c) {
+  const a = c.myLang ? displayLangName(c.myLang, findLanguage(c.myLang).name) : '';
+  const b = c.partnerLang ? displayLangName(c.partnerLang, findLanguage(c.partnerLang).name) : '';
+  return a && b && a !== b ? `${a} ⇄ ${b}` : a || b;
+}
+
+function openSavedModal() {
+  savedView = null;
+  renderSavedModal();
+  els.savedModal.classList.remove('hidden');
+}
+
+function renderSavedModal() {
+  const body = document.getElementById('savedBody');
+  const back = document.getElementById('savedBackBtn');
+  const title = document.getElementById('savedTitle');
+  const conv = savedView ? savedStore.get(savedView) : null;
+  if (savedView && !conv) savedView = null;
+  back.classList.toggle('hidden', !conv);
+  const nodes = [];
+  if (conv) {
+    const when = new Date(conv.started || conv.updated);
+    title.textContent = when.toLocaleString(getUiLang(), { dateStyle: 'medium', timeStyle: 'short' });
+    const meta = document.createElement('div');
+    meta.className = 'saved-meta';
+    meta.textContent = `${savedLangs(conv)} · ${t('stream.count', { n: conv.messages.length })}`;
+    const tools = document.createElement('div');
+    tools.className = 'saved-tools';
+    const pdf = document.createElement('button');
+    pdf.type = 'button';
+    pdf.className = 'mini-btn';
+    pdf.textContent = t('export.pdf');
+    pdf.addEventListener('click', () => exportPdf(conv.messages, when));
+    const txt = document.createElement('button');
+    txt.type = 'button';
+    txt.className = 'mini-btn';
+    txt.textContent = t('export.txt');
+    txt.addEventListener('click', () => exportTxt(conv.messages, when));
+    const del = makeConfirmButton('mini-btn danger-btn', t('saved.delete'), t('saved.deleteConfirm'), () => {
+      savedStore.remove(conv.id);
+      savedView = null;
+      renderSavedModal();
+      renderSavedButton();
+    });
+    tools.append(pdf, txt, del);
+    nodes.push(meta, tools);
+    const listEl = document.createElement('div');
+    listEl.className = 'saved-msgs';
+    for (const m of conv.messages) {
+      const it = document.createElement('div');
+      it.className = `saved-msg ${m.speaker === 'me' ? 'me' : 'partner'}`;
+      const w = document.createElement('div');
+      w.className = 'saved-msg-who';
+      const langs = m.targetLang && m.targetLang !== m.sourceLang
+        ? `${findLanguage(m.sourceLang).short} → ${findLanguage(m.targetLang).short}`
+        : findLanguage(m.sourceLang || '').short || '';
+      w.textContent = [exportWho(m), langs, m.time].filter(Boolean).join(' · ');
+      const o = document.createElement('div');
+      o.className = 'saved-msg-orig';
+      o.dir = 'auto';
+      o.textContent = m.originalText || '';
+      it.append(w, o);
+      if (m.translatedText) {
+        const tr = document.createElement('div');
+        tr.className = 'saved-msg-tr';
+        tr.dir = 'auto';
+        tr.textContent = m.translatedText;
+        it.appendChild(tr);
+      }
+      listEl.appendChild(it);
+    }
+    nodes.push(listEl);
+  } else {
+    title.textContent = t('saved.listTitle');
+    const list = savedStore.list();
+    if (!list.length) {
+      const empty = document.createElement('p');
+      empty.className = 'saved-empty';
+      empty.textContent = t('saved.empty');
+      nodes.push(empty);
+    }
+    for (const c of list) {
+      const item = document.createElement('div');
+      item.className = 'saved-item';
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'saved-open';
+      const d = document.createElement('strong');
+      d.textContent = new Date(c.started || c.updated).toLocaleString(getUiLang(), { dateStyle: 'medium', timeStyle: 'short' });
+      const sub = document.createElement('span');
+      sub.className = 'saved-sub';
+      sub.textContent = `${savedLangs(c)} · ${t('stream.count', { n: c.messages.length })}`;
+      const pv = document.createElement('span');
+      pv.className = 'saved-preview';
+      pv.dir = 'auto';
+      const first = c.messages.find((m) => m.originalText) || {};
+      pv.textContent = String(first.originalText || '').slice(0, 90);
+      open.append(d, sub, pv);
+      open.addEventListener('click', () => {
+        savedView = c.id;
+        renderSavedModal();
+        body.scrollTop = 0;
+      });
+      const del = makeConfirmButton('mini-btn danger-btn saved-del', t('saved.delete'), t('saved.deleteConfirm'), () => {
+        savedStore.remove(c.id);
+        renderSavedModal();
+        renderSavedButton();
+      });
+      item.append(open, del);
+      nodes.push(item);
+    }
+    if (list.length) {
+      const all = makeConfirmButton('online-btn secondary saved-del-all', t('saved.deleteAll'), t('saved.deleteAllConfirm'), () => {
+        savedStore.clear();
+        renderSavedModal();
+        renderSavedButton();
+      });
+      nodes.push(all);
+    }
+  }
+  body.replaceChildren(...nodes);
+}
+
+// ---------------------------------------------------------------------------
+// Guncellemeler (Ayarlar): GitHub'daki son surumle karsilastirma
+// ---------------------------------------------------------------------------
+const APP_VERSION = String(window.CEVIRI_VERSION || '');
+const APP_PLATFORM = window.CeviriTools ? 'android' : window.CEVIRI_DESKTOP ? 'desktop' : 'web';
+const updateState = { checking: false, info: null, error: false, at: 0 };
+
+function updateLink(href, label) {
+  const a = document.createElement('a');
+  a.className = 'online-btn primary update-dl';
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.textContent = label;
+  return a;
+}
+
+function renderUpdateSection() {
+  const ver = document.getElementById('appVersionLabel');
+  const status = document.getElementById('updateStatus');
+  const actions = document.getElementById('updateActions');
+  const btn = document.getElementById('checkUpdateBtn');
+  if (!ver || !status || !actions) return;
+  ver.textContent = APP_VERSION ? t('update.current', { v: APP_VERSION }) : t('update.devBuild');
+  btn.disabled = updateState.checking;
+  const nodes = [];
+  const info = updateState.info;
+  const newer = info && (!APP_VERSION || compareVersions(info.version, APP_VERSION) > 0);
+  if (updateState.checking) status.textContent = t('update.checking');
+  else if (updateState.error) status.textContent = t('update.failed');
+  else if (!info) status.textContent = '';
+  else {
+    const date = info.date ? new Date(info.date).toLocaleDateString(getUiLang(), { dateStyle: 'medium' }) : '';
+    if (APP_PLATFORM === 'web') status.textContent = t('update.webAlways');
+    else if (!newer) status.textContent = t('update.upToDate');
+    else status.textContent = t(APP_VERSION ? 'update.available' : 'update.latestIs', { v: info.version, date });
+  }
+  status.classList.toggle('update-new', Boolean(newer && APP_PLATFORM !== 'web' && !updateState.checking));
+  if (info && newer && !updateState.checking && APP_PLATFORM !== 'web') {
+    if (APP_PLATFORM === 'android') {
+      if (info.assets['CEVIRI.apk']) nodes.push(updateLink(info.assets['CEVIRI.apk'], t('update.dlPhone')));
+      if (info.assets['CEVIRI-saat.apk']) {
+        const w = updateLink(info.assets['CEVIRI-saat.apk'], t('update.dlWatch'));
+        w.classList.replace('primary', 'secondary');
+        nodes.push(w);
+      }
+      const hint = document.createElement('span');
+      hint.className = 'setting-desc';
+      hint.textContent = t('update.installHint');
+      nodes.push(hint);
+    } else if (info.assets['CEVIRI.exe']) {
+      nodes.push(updateLink(info.assets['CEVIRI.exe'], t('update.dlPc')));
+      const hint = document.createElement('span');
+      hint.className = 'setting-desc';
+      hint.textContent = t('update.pcHint');
+      nodes.push(hint);
+    }
+  }
+  actions.replaceChildren(...nodes);
+}
+
+async function checkForUpdate(force) {
+  if (updateState.checking) return;
+  if (!force && updateState.at && Date.now() - updateState.at < 30 * 60 * 1000) {
+    renderUpdateSection();
+    return;
+  }
+  const repo = repoFromPagesUrl(window.CEVIRI_WEB_URL);
+  if (!repo) {
+    updateState.error = true;
+    renderUpdateSection();
+    return;
+  }
+  updateState.checking = true;
+  renderUpdateSection();
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/latest`, {
+      headers: { Accept: 'application/vnd.github+json' },
+      cache: 'no-store',
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (!r.ok) throw new Error(String(r.status));
+    const info = releaseInfo(await r.json());
+    if (!info) throw new Error('release');
+    updateState.info = info;
+    updateState.error = false;
+    updateState.at = Date.now();
+  } catch {
+    updateState.error = true;
+  } finally {
+    clearTimeout(timer);
+    updateState.checking = false;
+    renderUpdateSection();
+  }
+}
+
+// Ayarlar acilinca: sesler, kayit sayisi, guncelleme (en fazla 30 dk'da bir sorar)
+function refreshSettingsExtras() {
+  renderVoiceSection();
+  renderSavedButton();
+  applyTheme();
+  checkForUpdate(false);
 }
 
 // Event Listeners
@@ -3213,6 +3680,8 @@ function bindEvents() {
 
   els.clearBtn.addEventListener('click', () => {
     if (state.mode === 'online') return;
+    if (state.settings.autoSave) saveCurrentConversation(false);
+    startNewConversation();
     state.messages = [];
     els.chatStream.querySelectorAll('.msg-card').forEach((n) => n.remove());
     els.emptyState.classList.remove('hidden');
@@ -3255,7 +3724,54 @@ function bindEvents() {
   els.settingsBtn.addEventListener('click', () => {
     els.settingsModal.classList.remove('hidden');
     renderOfflineSection();
+    refreshSettingsExtras();
   });
+
+  // Gorunum
+  document.querySelectorAll('#themeSeg [data-theme-val]').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.settings.theme = b.dataset.themeVal;
+      saveSettings();
+      applyTheme();
+    })
+  );
+  if (themeMq) {
+    const onSys = () => {
+      if (state.settings.theme === 'system') applyTheme();
+    };
+    if (themeMq.addEventListener) themeMq.addEventListener('change', onSys);
+    else if (themeMq.addListener) themeMq.addListener(onSys);
+  }
+
+  // Konusma kayitlari
+  const autoSaveToggle = document.getElementById('autoSaveToggle');
+  autoSaveToggle.checked = Boolean(state.settings.autoSave);
+  autoSaveToggle.addEventListener('change', (e) => {
+    state.settings.autoSave = e.target.checked;
+    saveSettings();
+    if (state.settings.autoSave) saveCurrentConversation(false);
+  });
+  document.getElementById('openSavedBtn').addEventListener('click', openSavedModal);
+  document.getElementById('closeSavedBtn').addEventListener('click', () => els.savedModal.classList.add('hidden'));
+  document.getElementById('savedBackBtn').addEventListener('click', () => {
+    savedView = null;
+    renderSavedModal();
+  });
+  els.savedModal.addEventListener('click', (e) => {
+    if (e.target === els.savedModal) els.savedModal.classList.add('hidden');
+  });
+  document.getElementById('exportSaveBtn').addEventListener('click', () => {
+    els.exportModal.classList.add('hidden');
+    saveCurrentConversation(true);
+  });
+  // Uygulamadan cikarken bekleyen otomatik kayit hemen yazilsin
+  window.addEventListener('pagehide', flushAutoSave);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushAutoSave();
+  });
+
+  // Guncellemeler
+  document.getElementById('checkUpdateBtn').addEventListener('click', () => checkForUpdate(true));
 
   els.closeSettingsBtn.addEventListener('click', () => {
     els.settingsModal.classList.add('hidden');
@@ -3367,6 +3883,14 @@ function rerenderForUiLang() {
   // Henuz konusulmamis yuz yuze kartlari yeni dilde goster
   if (!state.isActive && els.faceMeText.dataset.untouched !== 'false') els.faceMeText.textContent = t('face.tap');
   renderFacePartnerLang();
+  renderSavedButton();
+  renderUpdateSection();
+  if (!els.settingsModal.classList.contains('hidden')) {
+    renderVoiceSection();
+    renderOfflineSection();
+    applyTheme();
+  }
+  if (!els.savedModal.classList.contains('hidden')) renderSavedModal();
 }
 
 function bindUiLang() {
@@ -3411,6 +3935,7 @@ function setupCamera() {
 }
 
 function init() {
+  applyTheme();
   bindUiLang();
   setupCamera();
   populateLanguageSelects();
@@ -3420,7 +3945,10 @@ function init() {
 
   if ('speechSynthesis' in window) {
     loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
+    window.speechSynthesis.onvoiceschanged = () => {
+      loadVoices();
+      if (!els.settingsModal.classList.contains('hidden')) renderVoiceSection();
+    };
   }
 
   const urlParams = new URLSearchParams(window.location.search);

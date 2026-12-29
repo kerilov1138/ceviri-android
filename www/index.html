@@ -5,6 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>CEVIRI — Canlı Çift Yönlü Sesli Çeviri</title>
   <meta name="theme-color" content="#09090b" />
+  <script>
+    // Secilen gorunum (koyu/acik) sayfa cizilmeden uygulansin
+    try {
+      var cs = JSON.parse(localStorage.getItem('ceviri_settings') || '{}');
+      var th = cs.theme || 'dark';
+      var lt = th === 'light' || (th === 'system' && window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+      document.documentElement.setAttribute('data-theme', lt ? 'light' : 'dark');
+    } catch (e) {}
+  </script>
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
@@ -155,8 +164,8 @@
             <input id="cameraCaptureInput" class="visually-hidden-input" type="file" accept="image/*" capture="environment" />
           </label>
           <label class="online-btn secondary camera-pick">
-            <span aria-hidden="true">🖼️</span> <span data-i18n="cam.pick">Galeriden Seç</span>
-            <input id="cameraPickInput" class="visually-hidden-input" type="file" accept="image/*" />
+            <span aria-hidden="true">🖼️</span> <span data-i18n="cam.pickMany">Galeri / PDF</span>
+            <input id="cameraPickInput" class="visually-hidden-input" type="file" accept="image/*,application/pdf,.pdf" multiple />
           </label>
         </div>
         <div id="cameraPreviewWrap" class="camera-preview hidden">
@@ -165,6 +174,7 @@
         <div id="cameraStatus" class="camera-status hidden" role="status" aria-live="polite">
           <div class="camera-progress"><div id="cameraProgressBar" class="camera-progress-bar"></div></div>
           <span id="cameraStatusText"></span>
+          <button id="cameraBatchStop" type="button" class="mini-btn camera-batch-stop hidden" data-i18n="cam.batchStop">Durdur</button>
         </div>
         <div id="cameraResult" class="camera-result hidden">
           <label class="lang-label" for="cameraSourceText" data-i18n="cam.recognized">OKUNAN YAZI</label>
@@ -352,7 +362,59 @@
           </div>
           <input id="speechRateRange" type="range" min="0.75" max="1.4" step="0.05" value="1.0" />
         </div>
+
+        <div id="voiceSection" class="setting-row column">
+          <div class="setting-row-top">
+            <strong data-i18n="voice.title">Ses Seçimi</strong>
+          </div>
+          <span class="setting-desc" data-i18n="voice.desc">Her dil için çevirileri okuyacak sesi seçin; ▶ ile dinleyebilirsiniz.</span>
+          <div id="voiceRows" class="voice-rows"></div>
+        </div>
+
+        <div class="setting-row column">
+          <div class="setting-row-top">
+            <strong id="themeTitleLbl" data-i18n="theme.title">Görünüm</strong>
+          </div>
+          <div id="themeSeg" class="seg-control" role="radiogroup" aria-labelledby="themeTitleLbl">
+            <button type="button" role="radio" data-theme-val="dark" data-i18n="theme.dark">Koyu</button>
+            <button type="button" role="radio" data-theme-val="light" data-i18n="theme.light">Açık</button>
+            <button type="button" role="radio" data-theme-val="system" data-i18n="theme.system">Telefona göre</button>
+          </div>
+        </div>
+
+        <div id="savedSection" class="setting-row column">
+          <div class="setting-row-top">
+            <strong data-i18n="saved.title">Konuşma Kayıtları</strong>
+          </div>
+          <label class="setting-subrow">
+            <span data-i18n="saved.autoSave">Konuşmaları bu cihazda otomatik sakla</span>
+            <input id="autoSaveToggle" type="checkbox" />
+          </label>
+          <span class="setting-desc" data-i18n="saved.desc">Kayıtlar yalnızca bu cihazda tutulur, fotoğraflar saklanmaz. Kapalıyken konuşma çıkınca silinir; Dışa Aktar menüsünden tek tek de saklayabilirsiniz.</span>
+          <button id="openSavedBtn" type="button" class="online-btn secondary"></button>
+        </div>
+
+        <div id="updateSection" class="setting-row column">
+          <div class="setting-row-top">
+            <strong data-i18n="update.title">Güncellemeler</strong>
+            <span id="appVersionLabel" class="update-version"></span>
+          </div>
+          <div id="updateStatus" class="setting-desc" role="status" aria-live="polite"></div>
+          <div id="updateActions" class="update-actions"></div>
+          <button id="checkUpdateBtn" type="button" class="mini-btn update-check" data-i18n="update.check">🔄 Şimdi kontrol et</button>
+        </div>
       </div>
+    </div>
+  </div>
+
+  <div id="savedModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="savedTitle">
+    <div class="modal-card saved-card">
+      <div class="modal-header">
+        <button id="savedBackBtn" type="button" class="icon-btn hidden" aria-label="Geri" data-i18n-attr="aria-label:saved.back">‹</button>
+        <h3 id="savedTitle" data-i18n="saved.listTitle">Kayıtlı Konuşmalar</h3>
+        <button id="closeSavedBtn" type="button" class="icon-btn" aria-label="Kapat" data-i18n-attr="aria-label:settings.close">&times;</button>
+      </div>
+      <div id="savedBody" class="modal-body saved-body"></div>
     </div>
   </div>
 
@@ -365,6 +427,7 @@
       <div class="modal-body export-options">
         <button id="exportPdfBtn" type="button" class="online-btn primary" data-i18n="export.pdf">📄 PDF olarak kaydet</button>
         <button id="exportTxtBtn" type="button" class="online-btn secondary" data-i18n="export.txt">📝 Metin olarak kaydet</button>
+        <button id="exportSaveBtn" type="button" class="online-btn secondary" data-i18n="saved.saveNow">💾 Bu cihazda sakla</button>
       </div>
     </div>
   </div>
@@ -400,6 +463,7 @@
   </div>
 
   <script src="web-url.js"></script>
+  <script src="version.js"></script>
   <script src="capacitor-core.js"></script>
   <script src="mqtt.min.js"></script>
   <script src="online-relay.js"></script>

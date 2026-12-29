@@ -361,13 +361,35 @@
   }
 
   var synthState = { speaking: false, token: 0 };
+  // Telefondaki sesler (Ayarlar > Ses Secimi). TextToSpeech eklentisi sesi
+  // listedeki sira numarasiyla ister; _idx bunu tasir.
+  var nativeVoices = [];
+  function loadNativeVoices() {
+    if (!TTS || !TTS.getSupportedVoices) return;
+    TTS.getSupportedVoices().then(function (res) {
+      var list = (res && res.voices) || [];
+      nativeVoices = list.map(function (v, i) {
+        return {
+          name: String(v.voiceURI || v.name || ('voice-' + i)),
+          voiceURI: String(v.voiceURI || v.name || ''),
+          lang: String(v.lang || '').replace(/_/g, '-'),
+          localService: v.localService !== false,
+          default: Boolean(v.default),
+          _idx: i,
+        };
+      });
+      if (typeof nativeSynth.onvoiceschanged === 'function') {
+        try { nativeSynth.onvoiceschanged({}); } catch (e) { /* yoksay */ }
+      }
+    }).catch(function () { /* ses listesi alinamadi: dilin varsayilani kullanilir */ });
+  }
 
   var nativeSynth = {
     get speaking() { return synthState.speaking; },
     get pending() { return false; },
     get paused() { return false; },
     onvoiceschanged: null,
-    getVoices: function () { return []; },
+    getVoices: function () { return nativeVoices.slice(); },
     pause: function () {},
     resume: function () {},
     cancel: function () {
@@ -387,6 +409,7 @@
         volume: typeof u.volume === 'number' ? u.volume : 1,
         category: 'playback',
         queueStrategy: 0,
+        voice: u.voice && typeof u.voice._idx === 'number' ? u.voice._idx : undefined,
       }).then(function () {
         if (token === synthState.token) synthState.speaking = false;
         if (typeof u.onend === 'function') u.onend({});
@@ -403,4 +426,5 @@
     window.speechSynthesis = nativeSynth;
   }
   window.SpeechSynthesisUtterance = NativeUtterance;
+  setTimeout(loadNativeVoices, 300);
 })();

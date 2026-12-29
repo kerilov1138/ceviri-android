@@ -10,3 +10,4 @@ www/mqtt.min.js
 *.jks
 www/tesseract/
 out-desktop/
+www/pdfjs/

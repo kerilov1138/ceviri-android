@@ -24,6 +24,7 @@ const LIVE_GAP_MS = 350; // iki anlik okuma arasi bekleme
 const MIN_CONF = 55; // bundan dusuk guvenli satirlar (gurultu) atlanir
 const MAX_CHARS = 4000;
 const MAX_LINES = 40;
+const MAX_PDF_PAGES = 30; // bir seferde cevrilecek en fazla PDF sayfasi
 
 export function tessLangFor(code) {
   const lower = String(code || '').toLowerCase();
@@ -86,6 +87,45 @@ function queueOcr(fn) {
   const run = ocrChain.then(fn, fn);
   ocrChain = run.catch(() => {});
   return run;
+}
+
+// PDF sayfalari icin pdf.js (ilk PDF'de bir kez yuklenir)
+let pdfjsLoading = null;
+function loadPdfjs() {
+  if (!pdfjsLoading) {
+    const base = new URL('./pdfjs/', import.meta.url).href;
+    pdfjsLoading = import(base + 'pdf.min.js')
+      .then((lib) => {
+        lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+        return lib;
+      })
+      .catch((err) => {
+        pdfjsLoading = null;
+        throw err;
+      });
+  }
+  return pdfjsLoading;
+}
+
+export function isPdfFile(file) {
+  return Boolean(file) && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name || ''));
+}
+
+/** PDF sayfasini OCR icin beyaz zeminli tuvale cizer (uzun kenar ~maxSide) */
+async function renderPdfPage(pdf, pageNo, maxSide) {
+  const page = await pdf.getPage(pageNo);
+  const base = page.getViewport({ scale: 1 });
+  const scale = Math.min(4, maxSide / Math.max(base.width, base.height));
+  const vp = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(vp.width));
+  canvas.height = Math.max(1, Math.round(vp.height));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  page.cleanup();
+  return canvas;
 }
 
 function loadImage(file) {
@@ -206,6 +246,7 @@ export function initCamera(deps) {
     status: $('cameraStatus'),
     bar: $('cameraProgressBar'),
     statusText: $('cameraStatusText'),
+    batchStop: $('cameraBatchStop'),
     result: $('cameraResult'),
     source: $('cameraSourceText'),
     translated: $('cameraTranslatedText'),
@@ -227,6 +268,7 @@ export function initCamera(deps) {
   }
 
   let busy = false;
+  let batch = null; // { i, n, label, stop } toplu islemde (galeri / PDF)
   let lastPreviewUrl = null;
   let lastTranslation = { text: '', lang: '' };
   const trCache = new Map(); // "from|to|metin" -> ceviri
@@ -235,10 +277,11 @@ export function initCamera(deps) {
   // ---------------------------------------------------------------- durum
   function setStatus(text, progress) {
     el.status.classList.remove('hidden');
-    el.statusText.textContent = text;
+    el.statusText.textContent = batch ? `${batch.i}/${batch.n} · ${batch.label} — ${text}` : text;
     el.bar.style.width = `${Math.round(Math.max(0, Math.min(1, progress || 0)) * 100)}%`;
   }
   function hideStatus() {
+    if (batch) return; // toplu islem surerken durum satiri acik kalir
     el.status.classList.add('hidden');
   }
 
@@ -448,9 +491,10 @@ export function initCamera(deps) {
   }
 
   /** Fotografi okur, cevirir; cevirisi yazilmis halini Canli Dokum'e ekler. */
-  async function processStill(canvas, previewUrl) {
-    if (busy) return;
+  async function processStill(canvas, previewUrl, label) {
+    if (busy) return 'busy';
     busy = true;
+    let outcome = 'error';
     el.result.classList.add('hidden');
     const { from, to } = deps.getLangs();
     const langLabel = deps.langName(from);
@@ -473,8 +517,9 @@ export function initCamera(deps) {
       currentLogger = () => {};
       if (!text) {
         hideStatus();
-        deps.showAlert(deps.t('cam.noText'));
-        return;
+        if (!batch) deps.showAlert(deps.t('cam.noText'));
+        outcome = 'empty';
+        return outcome;
       }
       setStatus(deps.t('status.translating'), 1);
       // Satir satir ceviri (fotografin uzerine yazmak icin) + tum metin
@@ -483,8 +528,9 @@ export function initCamera(deps) {
         translations = lines.length ? await translateLines(lines, from, to) : [];
       } catch (err) {
         hideStatus();
-        deps.showAlert((err && err.userMessage) || deps.t('err.translate', { err: err.message }));
-        return;
+        if (batch) batch.lastError = (err && err.userMessage) || deps.t('err.translate', { err: err.message });
+        else deps.showAlert((err && err.userMessage) || deps.t('err.translate', { err: err.message }));
+        return outcome;
       }
       const fullTranslation = translations.length
         ? translations.filter(Boolean).join('\n')
@@ -503,16 +549,108 @@ export function initCamera(deps) {
       ctx.drawImage(canvas, 0, 0);
       drawTranslations(ctx, lines, translations, { sx: 1, sy: 1, ox: 0, oy: 0, width: out.width });
       const blob = await new Promise((r) => out.toBlob(r, 'image/jpeg', 0.9));
-      addEntry({ blob, from, to, source: text, translated: fullTranslation });
+      addEntry({ blob, from, to, source: text, translated: fullTranslation, label: label || '' });
+      outcome = 'ok';
+      return outcome;
     } catch (err) {
       hideStatus();
       // Yarim kalan isci (or. dil paketi inemedi) bir dahakine bastan kurulsun
       worker = null;
       workerLang = null;
-      deps.showAlert(deps.t('cam.error', { err: (err && err.message) || String(err) }));
+      const msg = deps.t('cam.error', { err: (err && err.message) || String(err) });
+      if (batch) batch.lastError = msg;
+      else deps.showAlert(msg);
+      return outcome;
     } finally {
       currentLogger = () => {};
       busy = false;
+    }
+  }
+
+  /**
+   * Galeriden secilen birden fazla fotograf ve/veya PDF: her fotograf ve her PDF
+   * sayfasi sirayla okunur, cevrilir ve Canli Dokum'e eklenir.
+   */
+  async function handleFiles(fileList) {
+    const files = [...(fileList || [])].filter(Boolean);
+    if (!files.length || busy || batch) return;
+    if (files.length === 1 && !isPdfFile(files[0])) return handleFile(files[0]);
+    const tasks = []; // { label, make: () => Promise<{canvas, url}> }
+    const notes = [];
+    batch = { i: 0, n: 0, label: '', stop: false, lastError: '' };
+    el.batchStop.classList.remove('hidden');
+    setStatus(deps.t('cam.preparing', { p: 0 }), 0);
+    try {
+      for (const file of files) {
+        if (isPdfFile(file)) {
+          let pdf;
+          try {
+            const lib = await loadPdfjs();
+            pdf = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+          } catch (err) {
+            notes.push(deps.t('cam.pdfError', { name: file.name || 'PDF', err: (err && err.message) || String(err) }));
+            continue;
+          }
+          const pages = Math.min(pdf.numPages, MAX_PDF_PAGES);
+          if (pdf.numPages > MAX_PDF_PAGES) notes.push(deps.t('cam.pdfTooLong', { name: file.name || 'PDF', n: MAX_PDF_PAGES }));
+          for (let p = 1; p <= pages; p++) {
+            tasks.push({
+              label: deps.t('cam.batchPage', { name: file.name || 'PDF', p }),
+              make: async () => {
+                const canvas = await renderPdfPage(pdf, p, MAX_SIDE);
+                const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
+                return { canvas, url: blob ? URL.createObjectURL(blob) : null };
+              },
+              done: p === pages ? () => pdf.destroy() : null,
+            });
+          }
+        } else {
+          tasks.push({
+            label: file.name || deps.t('cam.photoAlt'),
+            make: async () => {
+              const { img, url } = await loadImage(file);
+              return { canvas: drawToCanvas(img, img.naturalWidth, img.naturalHeight, MAX_SIDE), url };
+            },
+          });
+        }
+      }
+      batch.n = tasks.length;
+      let ok = 0;
+      let empty = 0;
+      let failed = 0;
+      for (let k = 0; k < tasks.length && !batch.stop; k++) {
+        const task = tasks[k];
+        batch.i = k + 1;
+        batch.label = task.label;
+        setStatus(deps.t('cam.preparing', { p: 0 }), 0);
+        let res = 'error';
+        try {
+          const { canvas, url } = await task.make();
+          res = await processStill(canvas, url, task.label);
+        } catch (err) {
+          batch.lastError = deps.t('cam.error', { err: (err && err.message) || String(err) });
+        }
+        if (task.done) task.done();
+        if (res === 'ok') ok++;
+        else if (res === 'empty') empty++;
+        else failed++;
+      }
+      const parts = [];
+      if (batch.n) parts.push(deps.t('cam.batchDone', { ok, n: batch.n }));
+      if (batch.stop && ok + empty + failed < batch.n) parts.push(deps.t('cam.batchStopped'));
+      if (empty) parts.push(deps.t('cam.batchEmpty', { n: empty }));
+      if (failed && batch.lastError) parts.push(batch.lastError);
+      parts.push(...notes);
+      batch = null;
+      el.batchStop.classList.add('hidden');
+      hideStatus();
+      if (parts.length) deps.showAlert(parts.join(' '));
+    } finally {
+      if (batch) {
+        batch = null;
+        el.batchStop.classList.add('hidden');
+        hideStatus();
+      }
     }
   }
 
@@ -561,7 +699,7 @@ export function initCamera(deps) {
     body.className = 'cam-entry-body';
     const meta = document.createElement('div');
     meta.className = 'cam-entry-meta';
-    meta.textContent = `${pad(e.time.getHours())}:${pad(e.time.getMinutes())} · ${deps.langName(e.from)} → ${deps.langName(e.to)}`;
+    meta.textContent = `${pad(e.time.getHours())}:${pad(e.time.getMinutes())} · ${deps.langName(e.from)} → ${deps.langName(e.to)}${e.label ? ` · ${e.label}` : ''}`;
     const tr = document.createElement('div');
     tr.className = 'cam-entry-tr';
     tr.dir = 'auto';
@@ -632,7 +770,17 @@ export function initCamera(deps) {
     handleFile(file);
   };
   el.capture.addEventListener('change', onChange);
-  el.pick.addEventListener('change', onChange);
+  // Galeri: birden fazla fotograf ve PDF secilebilir
+  el.pick.addEventListener('change', (e) => {
+    const files = e.target.files ? [...e.target.files] : [];
+    e.target.value = '';
+    handleFiles(files);
+  });
+  el.batchStop.addEventListener('click', () => {
+    if (batch) batch.stop = true;
+    el.batchStop.disabled = true;
+    setTimeout(() => (el.batchStop.disabled = false), 1500);
+  });
   el.open.addEventListener('click', openCamera);
   el.close.addEventListener('click', stopCamera);
   el.flip.addEventListener('click', () => {

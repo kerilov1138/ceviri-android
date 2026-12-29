@@ -10,6 +10,9 @@ const files = [
   ['node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js', 'www/tesseract/core/tesseract-core-lstm.wasm.js'],
   ['node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js', 'www/tesseract/core/tesseract-core-simd-lstm.wasm.js'],
   ['node_modules/tesseract.js-core/tesseract-core-relaxedsimd-lstm.wasm.js', 'www/tesseract/core/tesseract-core-relaxedsimd-lstm.wasm.js'],
+  // Kamerada PDF cevirisi: pdf.js (eski tarayici/WebView uyumlu "legacy" surum; .js uzantisi ile)
+  ['node_modules/pdfjs-dist/legacy/build/pdf.min.mjs', 'www/pdfjs/pdf.min.js'],
+  ['node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs', 'www/pdfjs/pdf.worker.min.js'],
 ];
 for (const [from, to] of files) {
   fs.mkdirSync(path.dirname(to), { recursive: true });

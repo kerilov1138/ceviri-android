@@ -1572,6 +1572,10 @@ function setMode(mode) {
 
   els.loopStage.classList.toggle('hidden', mode === 'face' || mode === 'camera');
   els.cameraStage.classList.toggle('hidden', mode !== 'camera');
+  if (cameraCtl) {
+    cameraCtl.setActive(mode === 'camera');
+    if (mode !== 'camera') els.messageCount.textContent = t('stream.count', { n: state.messages.length });
+  }
   els.faceStage.classList.toggle('hidden', mode !== 'face');
   els.onlineBar.classList.toggle('hidden', mode !== 'online');
   renderAudioRoute();
@@ -3221,7 +3225,9 @@ function rerenderForUiLang() {
   populateLanguageSelects();
   setPhase(state.phase);
   updateTurnUI();
-  els.messageCount.textContent = t('stream.count', { n: state.messages.length });
+  els.messageCount.textContent =
+    state.mode === 'camera' && cameraCtl ? t('cam.count', { n: cameraCtl.count() }) : t('stream.count', { n: state.messages.length });
+  if (cameraCtl) cameraCtl.refreshTexts();
   els.chatStream.querySelectorAll('.replay-btn').forEach((b) => (b.textContent = t('msg.replay')));
   els.chatStream.querySelectorAll('.copy-btn').forEach((b) => (b.textContent = t('msg.copy')));
   renderSlot('interim');
@@ -3269,6 +3275,11 @@ function setupCamera() {
     getLangs: () => ({ from: state.partnerLang, to: state.myLang }),
     translate: translateViaApi,
     speak: (text, lang) => speakText(text, lang),
+    saveBlob,
+    // Kamera modunda Canli Dokum basligindaki sayi: cekilen fotograf sayisi
+    onCount: (n) => {
+      els.messageCount.textContent = t('cam.count', { n });
+    },
   });
 }
 

@@ -130,8 +130,27 @@
       <section id="cameraStage" class="camera-stage hidden" aria-label="Kamerayla yazı çevirme" data-i18n-attr="aria-label:cam.aria">
         <p class="camera-hint" data-i18n="cam.hint">Menü, tabela veya belgenin fotoğrafını çekin ya da galeriden seçin; yazı okunup çevrilir.</p>
         <p id="cameraDirection" class="camera-direction" dir="auto"></p>
+        <!-- Uygulama ici kamera: yaziya tutunca anlik ceviri, deklansorle fotograf -->
+        <div id="camLive" class="cam-live hidden">
+          <div id="camViewport" class="cam-viewport">
+            <video id="camVideo" playsinline muted autoplay></video>
+            <canvas id="camOverlay" class="cam-overlay" aria-hidden="true"></canvas>
+            <span id="camLiveBadge" class="cam-live-badge"></span>
+            <button id="camFlipBtn" type="button" class="cam-round cam-flip" data-i18n-attr="title:cam.flip;aria-label:cam.flip" title="Kamerayı değiştir" aria-label="Kamerayı değiştir">🔄</button>
+            <button id="camCloseBtn" type="button" class="cam-round cam-close" data-i18n-attr="title:cam.close;aria-label:cam.close" title="Kamerayı kapat" aria-label="Kamerayı kapat">✕</button>
+          </div>
+          <div class="cam-controls">
+            <button id="camLiveToggle" type="button" class="mini-btn cam-live-toggle" aria-pressed="true"></button>
+            <button id="camShutterBtn" type="button" class="cam-shutter" data-i18n-attr="title:cam.shutter;aria-label:cam.shutter" title="Fotoğraf çek" aria-label="Fotoğraf çek"></button>
+            <span class="cam-controls-gap"></span>
+          </div>
+          <div id="camLiveText" class="cam-live-text" dir="auto" aria-live="polite"></div>
+        </div>
         <div class="camera-actions">
-          <label class="online-btn primary camera-pick">
+          <button id="camOpenBtn" type="button" class="online-btn primary camera-pick">
+            <span aria-hidden="true">📷</span> <span data-i18n="cam.open">Kamerayı Aç</span>
+          </button>
+          <label id="cameraCaptureLabel" class="online-btn primary camera-pick hidden">
             <span aria-hidden="true">📷</span> <span data-i18n="cam.take">Fotoğraf Çek</span>
             <input id="cameraCaptureInput" class="visually-hidden-input" type="file" accept="image/*" capture="environment" />
           </label>
@@ -226,6 +245,10 @@
         </div>
 
         <div id="chatStream" class="chat-stream" role="log" aria-live="polite">
+          <!-- Kamera modunda: cekilen fotograflar ve cevirileri (yalnizca bellekte) -->
+          <div id="cameraLog" class="camera-log hidden">
+            <p id="cameraLogEmpty" class="empty-state camera-log-empty" data-i18n="cam.logEmpty">Henüz fotoğraf yok. Çektiğiniz fotoğraflar çevirileriyle burada görünür; uygulamadan çıkınca silinir.</p>
+          </div>
           <div id="emptyState" class="empty-state">
             <p data-i18n="stream.empty">Henüz konuşma yok.</p>
             <span data-i18n="stream.emptyHint">Dilleri seçip mikrofona basın veya aşağıdan yazarak anında sesli çevirin.</span>
